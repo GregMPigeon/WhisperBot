@@ -228,6 +228,22 @@ def is_admin_or_host():
     return app_commands.check(predicate)
 
 
+NO_ACCESS_HINT = (
+    "Add the bot to that channel's permissions with View Channel and Send Messages, "
+    "or add it once to the channel's category."
+)
+
+
+def bot_can_post(channel) -> bool:
+    """Whether the bot can see and send messages in this channel. Private channels
+    often hide it unless the bot (or its category) is given access."""
+    me = getattr(channel.guild, "me", None)
+    if me is None:
+        return True  # can't tell, so don't warn
+    perms = channel.permissions_for(me)
+    return perms.view_channel and perms.send_messages
+
+
 async def safe_send(channel, content: str, label: str, **kwargs) -> bool:
     """Send a message; on failure, log to the console and return False instead of crashing."""
     try:
@@ -453,6 +469,11 @@ async def linkwhisperchannel(
         notes.append(f"**{role.name}** was marked dead and is now back in the game.")
     save_data()
     text = f"Linked {channel.mention} to role **{role.name}**."
+    if not bot_can_post(channel):
+        notes.append(
+            f"**Warning:** I can't see or post in {channel.mention}, so whispers to and from it will fail. "
+            + NO_ACCESS_HINT
+        )
     if notes:
         text += "\n" + "\n".join(notes)
     await interaction.response.send_message(text, ephemeral=True)
@@ -495,17 +516,23 @@ async def list_links(interaction: discord.Interaction):
         await interaction.response.send_message("No roles are linked." + removed_note, ephemeral=True)
         return
 
-    lines = []
+    lines, no_access = [], 0
     for role_id, channel_id in server_links.items():
         role = interaction.guild.get_role(int(role_id))
         channel = interaction.guild.get_channel(channel_id)
         role_text = f"**{role.name}**" if role else f"(deleted role {role_id})"
         channel_text = channel.mention if channel else f"(deleted channel {channel_id})"
+        if channel and not bot_can_post(channel):
+            channel_text += " (bot can't post here)"
+            no_access += 1
         lines.append(f"{role_text} - {channel_text}")
     lines.sort(key=str.lower)
+    header = f"Linked roles ({len(lines)}):"
+    if no_access:
+        lines.append(f"**{no_access} channel(s) the bot can't post in.** " + NO_ACCESS_HINT)
 
     # Split into chunks under Discord's 2000-character limit.
-    chunks, current = [], f"Linked roles ({len(lines)}):"
+    chunks, current = [], header
     for line in lines:
         if len(current) + len(line) + 1 > 1900:
             chunks.append(current)
@@ -531,9 +558,10 @@ async def list_links(interaction: discord.Interaction):
 async def setpubliclogchannel(interaction: discord.Interaction, channel: discord.TextChannel):
     gdata(interaction.guild_id)["public_log_channel_id"] = channel.id
     save_data()
-    await interaction.response.send_message(
-        f"{channel.mention} is now the public whisper log channel.", ephemeral=True
-    )
+    text = f"{channel.mention} is now the public whisper log channel."
+    if not bot_can_post(channel):
+        text += f"\n**Warning:** I can't see or post in {channel.mention}, so nothing will be logged there. " + NO_ACCESS_HINT
+    await interaction.response.send_message(text, ephemeral=True)
 
 
 @client.tree.command(
@@ -769,7 +797,10 @@ async def autolink(interaction: discord.Interaction, category: discord.CategoryC
         return
 
     lines = ["**Experimental.** Link these? Check every line first."]
-    lines += [f"**{r.name}** - {c.mention}" for r, c in matches]
+    lines += [f"**{r.name}** - {c.mention}" + ("" if bot_can_post(c) else " (bot can't post here)") for r, c in matches]
+    no_access = sum(1 for _, c in matches if not bot_can_post(c))
+    if no_access:
+        lines.append(f"**{no_access} of these channel(s) the bot can't post in.** They will be linked, but whispers will fail until you fix it. " + NO_ACCESS_HINT)
     if ambiguous:
         lines.append("Skipped (more than one channel fits): " + "; ".join(
             f"**{r.name}** fits " + ", ".join(c.mention for c in cs) for r, cs in ambiguous))
@@ -787,7 +818,10 @@ async def autolink(interaction: discord.Interaction, category: discord.CategoryC
             server_links[str(role.id)] = channel.id
             count += 1
         save_data()
-        return f"Linked {count} role(s). Use /list to check."
+        result = f"Linked {count} role(s). Use /list to check."
+        if no_access:
+            result += f"\n{no_access} of them the bot can't post in yet; /list marks them."
+        return result
 
     await interaction.response.send_message(text, view=ConfirmView(interaction.user.id, do_it), ephemeral=True)
 
@@ -801,6 +835,7 @@ __**Setup**__
 `/list`: show every link.
 `/setpubliclogchannel`: where "X is whispering Y" and day/night messages go.
 `/sethostrole`: the role whose members can use /togglewhispers. Leave it empty to remove it.
+-# Tip: keep the player channels in one category and add the bot to that category's permissions once (View Channel, Send Messages). The bot warns you about any channel it can't use.
 
 __**During the game**__
 `/togglewhispers`: switch between day and night. Night blocks whispers. (Admins and the host role.)
