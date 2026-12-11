@@ -23,11 +23,7 @@ Files (next to main.py):
                          Discord. Host-side only. Delete it to force a re-register.
 
 .env:
-- DISCORD_BOT_TOKEN      Required.
-- TEST_GUILD_ID          Optional, for testing only. When set, commands are
-                         registered ONLY in that one server (they show up
-                         instantly). Leave it out to register them for every
-                         server the bot is in.
+- DISCORD_BOT_TOKEN      Required. The only setting.
 """
 
 import asyncio
@@ -49,8 +45,6 @@ load_dotenv()  # reads a .env file in the same directory, if present
 
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "PUT_YOUR_TOKEN_HERE")
 
-TEST_GUILD_ID = int(os.environ.get("TEST_GUILD_ID", "0") or "0")
-
 DATA_FILE = "whisper_data.json"
 ACCESS_FILE = "whisper_access.json"
 SYNC_FILE = "command_sync.json"
@@ -63,7 +57,7 @@ NO_MENTIONS = discord.AllowedMentions(users=False, roles=False, everyone=False)
 
 # server_id (str) -> that server's data:
 #   "links":                 role_id (str) -> channel_id (int)
-#   "public_log_channel_id": channel for "X is whispering Y" and night/day messages
+#   "public_log_channel_id": channel for "X is whispering Y" and whispers on/off messages
 #   "is_night":              when true, whispers are blocked in that server
 #   "dead_role_ids":         roles marked dead with /dead, shown as "(dead)" in lists
 #   "host_role_id":          members with this role can run /togglewhispers. Set via /sethostrole.
@@ -303,7 +297,7 @@ def chunk_lines(lines: list[str], limit: int = 1900) -> list[str]:
 HELP_TEXT = """**Whisper Bot Help**
 
 __**Whispers**__
-`/whisper`: use it in your own private channel. Pick a player and type your message. Whispers are blocked at night.
+`/whisper`: use it in your own private channel. Pick a player and type your message. Only works while whispers are enabled.
 
 __**Help**__
 `/whisperhelp`: this message. Only you see it."""
@@ -326,34 +320,27 @@ class WhisperClient(discord.Client):
 
     async def setup_hook(self):
         load_data()
-        test_guild = discord.Object(id=TEST_GUILD_ID) if TEST_GUILD_ID else None
-        if test_guild:
-            self.tree.copy_global_to(guild=test_guild)
 
         # Only re-register commands with Discord when they changed. Discord limits
         # how often this can happen per day, and frequent restarts can hit that.
         # Delete command_sync.json on the host to force a re-register.
-        fingerprint = self.command_fingerprint(test_guild)
+        fingerprint = self.command_fingerprint()
         saved = read_json(SYNC_FILE, {})
         if isinstance(saved, dict) and saved.get("fingerprint") == fingerprint:
-            print(f"Commands unchanged, skipped re-registering ({len(self.tree.get_commands(guild=test_guild))} command(s)).")
+            print(f"Commands unchanged, skipped re-registering ({len(self.tree.get_commands())} command(s)).")
             return
 
-        if test_guild:
-            synced = await self.tree.sync(guild=test_guild)
-            print(f"TEST MODE: synced {len(synced)} command(s) to test server {TEST_GUILD_ID} only.")
-        else:
-            synced = await self.tree.sync()
-            print(f"Synced {len(synced)} command(s) for every server (the first time can take up to an hour to appear).")
+        synced = await self.tree.sync()
+        print(f"Synced {len(synced)} command(s) for every server (the first time can take up to an hour to appear).")
         write_json(SYNC_FILE, {"fingerprint": fingerprint})
 
-    def command_fingerprint(self, guild) -> str:
-        commands = self.tree.get_commands(guild=guild)
+    def command_fingerprint(self) -> str:
+        commands = self.tree.get_commands()
         try:
             payload = [c.to_dict(self.tree) for c in commands]
         except TypeError:  # older discord.py
             payload = [c.to_dict() for c in commands]
-        blob = json.dumps({"guild": TEST_GUILD_ID, "commands": payload}, sort_keys=True, default=str)
+        blob = json.dumps({"commands": payload}, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()
 
     async def on_ready(self):
@@ -552,7 +539,7 @@ async def list_links(interaction: discord.Interaction):
     name="setpubliclogchannel",
     description="(Admin) Set the public channel that logs who is whispering whom.",
 )
-@app_commands.describe(channel="The public channel for whisper logs and night/day announcements")
+@app_commands.describe(channel="The public channel for whisper logs and whispers on/off announcements")
 @app_commands.guild_only()
 @is_admin()
 async def setpubliclogchannel(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -581,7 +568,7 @@ async def sethostrole(interaction: discord.Interaction, role: discord.Role | Non
     await interaction.response.send_message(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
 
-@client.tree.command(name="togglewhispers", description="(Host) Toggle night/day. Whispers are blocked during the night.")
+@client.tree.command(name="togglewhispers", description="(Host) Turn whispers on or off for this server.")
 @app_commands.guild_only()
 @is_admin_or_host()
 async def togglewhispers(interaction: discord.Interaction):
@@ -589,7 +576,7 @@ async def togglewhispers(interaction: discord.Interaction):
     g["is_night"] = not g["is_night"]
     save_data()
 
-    announcement = "It is now nighttime." if g["is_night"] else "It is now daytime."
+    announcement = "Whispers are now disabled." if g["is_night"] else "Whispers are now enabled."
     # Acknowledge first so Discord's 3-second limit can't be missed.
     await interaction.response.send_message(announcement, ephemeral=True)
 
@@ -718,7 +705,7 @@ async def dead(interaction: discord.Interaction, player: str, member: discord.Me
     )
 
 
-@client.tree.command(name="resetwhisperlinks", description="(Admin) Clear this server's links and dead players, and set it to day.")
+@client.tree.command(name="resetwhisperlinks", description="(Admin) Clear this server's links and dead players, and enable whispers.")
 @app_commands.guild_only()
 @is_admin()
 async def resetwhisperlinks(interaction: discord.Interaction):
@@ -732,11 +719,11 @@ async def resetwhisperlinks(interaction: discord.Interaction):
         g["is_night"] = False
         save_data()
         print(f"/resetwhisperlinks by {interaction.user} in server {guild_id}: cleared {count} link(s) and dead players.")
-        return f"Reset done. Removed {count} link(s) in this server, cleared dead players, and set it to day."
+        return f"Reset done. Removed {count} link(s) in this server, cleared dead players, and enabled whispers."
 
     await interaction.response.send_message(
         f"Reset this server? This removes all {len(links(guild_id))} link(s) in this server and the dead list, "
-        "and sets it to day.\nRoles, channels and the public log channel are not touched. Other servers are not affected.",
+        "and enables whispers.\nRoles, channels and the public log channel are not touched. Other servers are not affected.",
         view=ConfirmView(interaction.user.id, do_it),
         ephemeral=True,
     )
@@ -833,17 +820,17 @@ __**Setup**__
 `/unlinkwhisperchannel`: remove a link.
 `/autolink`: (experimental) link channels to roles by matching names. Shows a preview first.
 `/list`: show every link.
-`/setpubliclogchannel`: where "X is whispering Y" and day/night messages go.
+`/setpubliclogchannel`: where "X is whispering Y" and whispers on/off messages go.
 `/sethostrole`: the role whose members can use /togglewhispers. Leave it empty to remove it.
 -# Tip: keep the player channels in one category and add the bot to that category's permissions once (View Channel, Send Messages). The bot warns you about any channel it can't use.
 
 __**During the game**__
-`/togglewhispers`: switch between day and night. Night blocks whispers. (Admins and the host role.)
+`/togglewhispers`: turn whispers on or off. (Admins and the host role.)
 `/dead`: unlink a dead player's channel. Pick the member too, to take the role from them (the role itself is kept). Asks to confirm.
 -# For /dead to take a role away, the bot needs the Manage Roles permission, and the bot's role must be ABOVE the player roles in Server Settings > Roles.
 
 __**After the game**__
-`/resetwhisperlinks`: clear this server's links and dead players, and set it to day. Asks to confirm.
+`/resetwhisperlinks`: clear this server's links and dead players, and enable whispers. Asks to confirm.
 
 -# Everything here only affects this server. Needs the Manage Server permission, except where it says host role. Players' commands are in /whisperhelp."""
 
@@ -906,7 +893,7 @@ async def whisper(
     guild = interaction.guild
     if gdata(guild.id)["is_night"]:
         await interaction.response.send_message(
-            "Whispers cannot be sent during the night.", ephemeral=True
+            "Whispers are currently disabled.", ephemeral=True
         )
         return
 
